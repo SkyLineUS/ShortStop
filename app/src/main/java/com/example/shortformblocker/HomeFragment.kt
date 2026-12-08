@@ -1,9 +1,12 @@
 package com.example.shortformblocker
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.fragment.app.Fragment
 import android.view.LayoutInflater
 import android.view.View
@@ -93,20 +96,30 @@ class HomeFragment : Fragment() {
         instagramSwitch.isChecked = cachedInstagram
         isBindingSwitches = false
 
-        // YouTube switch
-        youtubeSwitch.setOnCheckedChangeListener { switchView, isChecked ->
-            if (isBindingSwitches) return@setOnCheckedChangeListener
-            prefs.edit { putBoolean("yt_$uid", isChecked) }
-            userRef.collection("trackedApps").document("youtube")
-                .set(mapOf("blockShortFormOnly" to isChecked), SetOptions.merge())
+        val changedLocally = mutableSetOf<String>()
+        fun bindBlockSwitch(toggle: MaterialSwitch, appId: String, cacheKey: String) {
+            toggle.setOnCheckedChangeListener { _, isChecked ->
+                if (isBindingSwitches) return@setOnCheckedChangeListener
+                changedLocally.add(appId)
+                prefs.edit { putBoolean(cacheKey, isChecked) }
+                userRef.collection("trackedApps").document(appId)
+                    .set(mapOf("blockShortFormOnly" to isChecked), SetOptions.merge())
+                updateAccessibilityPrompt(view)
+            }
         }
-        // Instagram switch
-        instagramSwitch.setOnCheckedChangeListener { switchView, isChecked ->
-            if (isBindingSwitches) return@setOnCheckedChangeListener
-            prefs.edit { putBoolean("ig_$uid", isChecked) }
-            userRef.collection("trackedApps").document("instagram")
-                .set(mapOf("blockShortFormOnly" to isChecked), SetOptions.merge())
+        bindBlockSwitch(youtubeSwitch, "youtube", "yt_$uid")
+        bindBlockSwitch(instagramSwitch, "instagram", "ig_$uid")
+
+        view.findViewById<View>(R.id.enableShortFormBlockingButton).setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(
+                    requireContext(), R.string.accessibility_settings_unavailable, Toast.LENGTH_SHORT
+                ).show()
+            }
         }
+        updateAccessibilityPrompt(view)
 
         // Update name from db, update screen, save to SharedPreferences
         userRef.get()
@@ -131,24 +144,21 @@ class HomeFragment : Fragment() {
         // Update toggles from db, update screen, save to SharedPreferences
         userRef.collection("trackedApps").get()
             .addOnSuccessListener { snapshot ->
-                if (!isAdded) return@addOnSuccessListener
+                if (this.view !== view || auth.currentUser?.uid != uid) return@addOnSuccessListener
 
-                val ytEnabled = snapshot.documents
-                    .firstOrNull { it.id == "youtube" }
-                    ?.getBoolean("blockShortFormOnly") ?: false
-                val igEnabled = snapshot.documents
-                    .firstOrNull { it.id == "instagram" }
-                    ?.getBoolean("blockShortFormOnly") ?: false
-
-                prefs.edit {
-                    putBoolean("yt_$uid", ytEnabled)
-                    putBoolean("ig_$uid", igEnabled)
+                fun applySavedSwitch(toggle: MaterialSwitch, appId: String, cacheKey: String) {
+                    if (appId in changedLocally) return
+                    val enabled = snapshot.documents.firstOrNull { it.id == appId }
+                        ?.getBoolean("blockShortFormOnly") ?: false
+                    prefs.edit { putBoolean(cacheKey, enabled) }
+                    toggle.isChecked = enabled
                 }
 
                 isBindingSwitches = true
-                if (youtubeSwitch.isChecked != ytEnabled) youtubeSwitch.isChecked = ytEnabled
-                if (instagramSwitch.isChecked != igEnabled) instagramSwitch.isChecked = igEnabled
+                applySavedSwitch(youtubeSwitch, "youtube", "yt_$uid")
+                applySavedSwitch(instagramSwitch, "instagram", "ig_$uid")
                 isBindingSwitches = false
+                updateAccessibilityPrompt(view)
             }
             .addOnFailureListener { e ->
                 if (!isAdded) return@addOnFailureListener
@@ -160,8 +170,17 @@ class HomeFragment : Fragment() {
             }
     }
 
+    private fun updateAccessibilityPrompt(root: View) {
+        val blockingRequested = root.findViewById<MaterialSwitch>(R.id.youtubeSwitch).isChecked ||
+            root.findViewById<MaterialSwitch>(R.id.instagramSwitch).isChecked
+        val needsAccess = blockingRequested && !ShortFormBlockerService.isEnabled(requireContext())
+        root.findViewById<View>(R.id.enableShortFormBlockingButton).visibility =
+            if (needsAccess) View.VISIBLE else View.GONE
+    }
+
     override fun onResume() {
         super.onResume()
+        view?.let(::updateAccessibilityPrompt)
         // recheck the streak every time the page shows up (e.g. coming back from youtube)
         refreshStreak()
     }

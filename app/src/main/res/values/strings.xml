@@ -2,4 +2,12 @@
     <string name="app_name">ShortStop</string>
     <!-- TODO: Remove or change this placeholder text -->
     <string name="hello_blank_fragment">Hello blank fragment</string>
+    <string name="short_form_service_name">ShortStop blocking</string>
+    <string name="short_form_service_description">ShortStop checks for the Shorts and Reels players on screen in YouTube and Instagram and presses Back when blocking is enabled for that app. Screen content stays on your device.</string>
+    <string name="short_form_block_title">Short-form blocking</string>
+    <string name="short_form_block_subtitle">Choose which players to block</string>
+    <string name="block_youtube_shorts">YouTube Shorts</string>
+    <string name="block_instagram_reels">Instagram Reels</string>
+    <string name="enable_short_form_blocking">Enable ShortStop in Accessibility settings</string>
+    <string name="accessibility_settings_unavailable">Accessibility settings are unavailable on this device</string>
 </resources>

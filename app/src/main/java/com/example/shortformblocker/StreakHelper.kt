@@ -42,9 +42,6 @@ object StreakHelper {
                 .addOnSuccessListener { snapshot ->
                     val stored = snapshot.documents.associate { it.id to (it.getLong("totalMs") ?: 0L) }
 
-                    // save the phone's numbers too, so they're still around after android deletes them
-                    UsageSync.saveRecentDays(usageRef, deviceUsage, stored, today)
-
                     // same as metrics: take whichever is bigger, phone or firestore
                     fun overLimit(day: LocalDate): Boolean {
                         val used = maxOf(

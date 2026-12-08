@@ -117,17 +117,15 @@ class MetricsFragment : Fragment() {
                 // user might've left the page while this was loading
                 if (!isAdded || view == null) return@post
 
-                syncWithFirestore(usage, lastWeekStart, today)
+                loadSavedUsage(usage, lastWeekStart)
             }
         }
     }
 
-    // saves recent days to firestore and fills in older days from what was saved before
-    // (android only keeps ~7-10 days of usage, so firestore is how we remember last week)
-    private fun syncWithFirestore(
+    // Fill in older days from usage saved by the background monitor.
+    private fun loadSavedUsage(
         deviceUsage: Map<LocalDate, Map<String, Long>>,
-        lastWeekStart: LocalDate,
-        today: LocalDate
+        lastWeekStart: LocalDate
     ) {
         // daily totals from the phone, e.g. 2026-11-29 -> 720000
         val deviceTotals = deviceUsage.mapValues { (_, apps) -> apps.values.sum() }
@@ -157,8 +155,6 @@ class MetricsFragment : Fragment() {
                 val merged = deviceTotals.mapValues { (day, total) ->
                     maxOf(total, stored[day.toString()] ?: 0L)
                 }
-
-                UsageSync.saveRecentDays(usageRef, deviceUsage, stored, today)
 
                 if (!isAdded || view == null) return@addOnSuccessListener
                 showWeeklyUsage(merged)

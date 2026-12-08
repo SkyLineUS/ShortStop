@@ -7,10 +7,12 @@ import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import com.google.android.gms.tasks.Task
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import java.time.LocalDate
@@ -26,6 +28,7 @@ class UsageMonitorService : Service() {
     companion object {
         private const val TAG = "UsageMonitorService"
         private const val CHECK_EVERY_SEC = 30L
+        private const val SYNC_INTERVAL_MS = 60_000L
         private const val WARN_BEFORE_MS = 5 * 60_000L     // "warn me 5 min before limit"
         private const val REMIND_EVERY_MS = 5 * 60_000L    // "remind me if ignored"
 
@@ -67,6 +70,18 @@ class UsageMonitorService : Service() {
 
     // background thread that runs check() every 30 sec
     private var scheduler: ScheduledExecutorService? = null
+
+    private data class SyncAttempt(
+        val uid: String,
+        val day: LocalDate,
+        val totalMs: Long,
+        val startedAt: Long,
+        val task: Task<Unit>
+    )
+
+    // Accessed only on the monitor's scheduler thread.
+    private var lastSyncAttempt: SyncAttempt? = null
+    private var lastSuccessfulSync: SyncAttempt? = null
 
     // nothing binds to this service, it's only started
     override fun onBind(intent: Intent?): IBinder? = null
@@ -146,7 +161,34 @@ class UsageMonitorService : Service() {
         }
     }
 
-    // runs every 30 sec: if a tracked app is open, see if any alert is due
+    private fun syncUsage(uid: String, day: LocalDate, apps: Map<String, Long>) {
+        val now = SystemClock.elapsedRealtime()
+        val previousAttempt = lastSyncAttempt
+        if (previousAttempt != null) {
+            if (!previousAttempt.task.isComplete) return
+            if (previousAttempt.task.isSuccessful) lastSuccessfulSync = previousAttempt
+            if (previousAttempt.uid == uid && previousAttempt.day == day &&
+                now - previousAttempt.startedAt < SYNC_INTERVAL_MS
+            ) return
+        }
+
+        val totalMs = apps.values.sum()
+        val synced = lastSuccessfulSync
+        val needsBackfill = synced == null || synced.uid != uid || synced.day != day
+        if (!needsBackfill && totalMs <= synced.totalMs) return
+
+        // Refresh completed days at startup and rollover, including yesterday's final total.
+        val recentUsage = if (needsBackfill) {
+            UsageStatsHelper.usageForDays(this, (1L..6L).map { day.minusDays(it) })
+        } else {
+            emptyMap()
+        }
+        val task = UsageSync.saveDays(uid, recentUsage + (day to apps))
+        lastSyncAttempt = SyncAttempt(uid, day, totalMs, now, task)
+        task.addOnFailureListener { e -> Log.w(TAG, "failed to sync usage", e) }
+    }
+
+    // Runs every 30 seconds to sync usage and check open apps for alerts.
     private fun check() {
         // an uncaught error would stop the loop for good, so catch everything
         try {
@@ -157,11 +199,13 @@ class UsageMonitorService : Service() {
             }
             if (!UsageStatsHelper.hasUsageAccess(this)) return
 
-            val snapshot = UsageStatsHelper.todaySnapshot(this)
+            val day = LocalDate.now()
+            val snapshot = UsageStatsHelper.todaySnapshot(this, day)
+            syncUsage(uid, day, snapshot.totals)
             if (snapshot.openApps.isEmpty()) return // not on youtube/instagram right now
 
             val settings = settingsCache(uid)
-            val today = LocalDate.now().toString()
+            val today = day.toString()
             val now = System.currentTimeMillis()
 
             // remembers which alerts were sent today so they don't repeat. resets each day

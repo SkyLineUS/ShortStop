@@ -46,6 +46,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Tracks time spent in selected apps and alerts the user when their daily limit is reached" />
         </service>
+        <service
+            android:name=".ShortFormBlockerService"
+            android:exported="true"
+            android:label="@string/short_form_service_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/short_form_blocker_service" />
+        </service>
     </application>
 
 </manifest>

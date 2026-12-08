@@ -121,8 +121,8 @@ object UsageStatsHelper {
     }
 
     // today's usage from midnight until now, plus which tracked app is open right now
-    fun todaySnapshot(context: Context): UsageSnapshot {
-        val midnight = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    fun todaySnapshot(context: Context, day: LocalDate): UsageSnapshot {
+        val midnight = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         return usageSnapshot(context, midnight, System.currentTimeMillis())
     }
 
