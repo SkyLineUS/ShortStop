@@ -54,73 +54,69 @@ object UsageStatsHelper {
         }
     }
 
-    // gives back foreground time (ms) per tracked app for each day, e.g. {2026-11-29={youtube=600000}}
-    // this is slow, so don't call it on the main thread
+    // An empty app map means confirmed zero. A missing day means no usable history.
     fun usageForDays(context: Context, days: List<LocalDate>): Map<LocalDate, Map<String, Long>> {
         val zone = ZoneId.systemDefault()
-
-        // associateWith makes a map of day -> that day's usage
-        return days.associateWith { day ->
-            // turn the day into start/end timestamps
-            val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            usageForRange(context, start, end)
+        return buildMap {
+            for (day in days) {
+                val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
+                val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                val snapshot = usageSnapshot(context, start, end)
+                if (snapshot.historyAvailable) put(day, snapshot.totals)
+            }
         }
     }
 
-    // gives back foreground time (ms) per tracked app between start and end
-    fun usageForRange(context: Context, start: Long, end: Long): Map<String, Long> =
-        usageSnapshot(context, start, end).totals
+    data class UsageSnapshot(
+        val totals: Map<String, Long>,
+        val openApps: Set<String>,
+        val historyAvailable: Boolean
+    )
 
-    // totals = time per app, openApps = tracked apps that are still open at the end of the range
-    // (for today, openApps is whatever tracked app is on screen right now)
-    data class UsageSnapshot(val totals: Map<String, Long>, val openApps: Set<String>)
+    private fun usageSnapshot(context: Context, start: Long, end: Long): UsageSnapshot {
+        val manager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val totals = mutableMapOf<String, Long>()
+        val openSince = mutableMapOf<String, Long>()
+        val seen = mutableSetOf<String>()
+        val cutoff = minOf(end, System.currentTimeMillis())
 
-    // log time when the app was opened -> log time when it closes -> add total time open
-    fun usageSnapshot(context: Context, start: Long, end: Long): UsageSnapshot {
-        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-        val totals = HashMap<String, Long>()    // app key -> total time
-        val openSince = HashMap<String, Long>() // app key -> when it was opened
-        val seen = HashSet<String>()            // apps we've already seen an event for
+        // Read the preceding day to establish which sessions were already open at midnight.
+        val events = manager.queryEvents(start - 86_400_000L, cutoff)
+            ?: return UsageSnapshot(emptyMap(), emptySet(), false)
+        val historyAvailable = events.hasNextEvent()
 
-        // grab every app event in the range (null if we don't have access)
-        val events = usm.queryEvents(start, end) ?: return UsageSnapshot(emptyMap(), emptySet())
+        fun addTime(key: String, from: Long, until: Long) {
+            val duration = until - maxOf(start, from)
+            if (duration > 0) totals[key] = (totals[key] ?: 0L) + duration
+        }
 
-        // reuse one event object instead of making a new one for every event
         val event = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-
-            // skip apps we're not tracking
+            if (event.eventType == UsageEvents.Event.DEVICE_SHUTDOWN ||
+                event.eventType == UsageEvents.Event.DEVICE_STARTUP
+            ) {
+                openSince.forEach { (key, from) -> addTime(key, from, event.timeStamp) }
+                openSince.clear()
+                seen.addAll(TRACKED_PACKAGES.values)
+                continue
+            }
             val key = TRACKED_PACKAGES[event.packageName] ?: continue
-
             when (event.eventType) {
-                // app opened: save the time (putIfAbsent keeps the earlier time if it's already open)
                 EVENT_RESUMED -> openSince.putIfAbsent(key, event.timeStamp)
-
-                // app closed: add how long it was open
                 EVENT_PAUSED -> {
-                    // if the first thing we see is a close, the app was already open when
-                    // the range started (like using it past midnight), so count from the start
                     val from = openSince.remove(key) ?: if (key !in seen) start else null
-                    if (from != null && event.timeStamp > from) {
-                        totals[key] = (totals[key] ?: 0L) + (event.timeStamp - from)
-                    }
+                    if (from != null) addTime(key, from, event.timeStamp)
                 }
+                else -> continue
             }
             seen.add(key)
         }
 
-        // anything still open when the range ends gets counted up to the end,
-        // or up to right now if it's today and the day isn't over yet
-        val cutoff = minOf(end, System.currentTimeMillis())
-        openSince.forEach { (key, from) ->
-            if (cutoff > from) totals[key] = (totals[key] ?: 0L) + (cutoff - from)
-        }
-        return UsageSnapshot(totals, openSince.keys.toSet())
+        openSince.forEach { (key, from) -> addTime(key, from, cutoff) }
+        return UsageSnapshot(totals, openSince.keys.toSet(), historyAvailable)
     }
 
-    // today's usage from midnight until now, plus which tracked app is open right now
     fun todaySnapshot(context: Context, day: LocalDate): UsageSnapshot {
         val midnight = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         return usageSnapshot(context, midnight, System.currentTimeMillis())

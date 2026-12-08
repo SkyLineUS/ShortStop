@@ -15,8 +15,12 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.lifecycle.ViewModelProvider
+import com.google.android.gms.tasks.Tasks
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Source
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.temporal.TemporalAdjusters
@@ -41,6 +45,8 @@ class MetricsFragment : Fragment() {
     // Background thread for reading usage stats, and a handler to post results back to the UI
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val leaderboardCards = mutableMapOf<String, View>()
+    private var leaderboardRefresh = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,8 +79,6 @@ class MetricsFragment : Fragment() {
                 ).show()
             }
         }
-
-        loadLeaderboard()
     }
 
     override fun onResume() {
@@ -85,6 +89,12 @@ class MetricsFragment : Fragment() {
             if (hasAccess) View.GONE else View.VISIBLE
 
         if (hasAccess) loadWeeklyUsage()
+        view?.let(::loadLeaderboard)
+    }
+
+    override fun onDestroyView() {
+        leaderboardCards.clear()
+        super.onDestroyView()
     }
 
     override fun onDestroy() {
@@ -110,7 +120,8 @@ class MetricsFragment : Fragment() {
 
         // reading usage needs time to load, so keep it off the main (ui) thread
         executor.execute {
-            val usage = UsageStatsHelper.usageForDays(appContext, days)
+            val observed = UsageStatsHelper.usageForDays(appContext, days)
+            val usage = days.associateWith { observed[it].orEmpty() }
 
             // views can only be touched on the main thread, so hop back over to it
             mainHandler.post {
@@ -189,120 +200,116 @@ class MetricsFragment : Fragment() {
         view?.findViewById<UsageChartView>(R.id.weeklyChartView)?.setData(thisWeek, lastWeek)
     }
 
-    private data class LeaderboardUser(
-        val name: String,
-        val username: String,
-        val totalMs: Long
-    )
+    private fun showLeaderboard(root: View, uid: String, users: List<LeaderboardEntry>) {
+        val container = root.findViewById<LinearLayout>(R.id.leaderboardContainer)
+        val ids = users.mapTo(mutableSetOf()) { it.profile.uid }
+        for (removed in leaderboardCards.keys.toSet() - ids) {
+            container.removeView(leaderboardCards.remove(removed))
+        }
+        users.forEachIndexed { index, user ->
+            val card = leaderboardCards.getOrPut(user.profile.uid) {
+                layoutInflater.inflate(R.layout.item_leaderboard, container, false)
+            }
+            val currentIndex = container.indexOfChild(card)
+            if (currentIndex != index) {
+                if (currentIndex >= 0) container.removeViewAt(currentIndex)
+                container.addView(card, index)
+            }
 
-    // Shows the leaderboard with lowest screen times first
-    private fun showLeaderboard(users: List<LeaderboardUser>) {
-        val container = view?.findViewById<LinearLayout>(
-            R.id.leaderboardContainer
-        ) ?: return
-        // Clear old cards
-        container.removeAllViews()
-        val sortedUsers = users.sortedBy { it.totalMs }
-        // One card for each user
-        sortedUsers.forEachIndexed { index, user ->
-            val card = layoutInflater.inflate(
-                R.layout.item_leaderboard,
-                container,
-                false
-            )
-
-            card.findViewById<TextView>(R.id.rankTextView).text =
-                "${index + 1}"
-
-            card.findViewById<TextView>(R.id.nameTextView).text =
-                user.name
-
-            card.findViewById<TextView>(R.id.usernameTextView).text =
-                "@${user.username}"
-
-            card.findViewById<TextView>(R.id.timeTextView).text =
-                UsageStatsHelper.formatDuration(user.totalMs)
-
-            container.addView(card)
+            fun setText(id: Int, value: String) {
+                val label = card.findViewById<TextView>(id)
+                if (label.text.toString() != value) label.text = value
+            }
+            setText(R.id.rankTextView, "${index + 1}")
+            setText(R.id.nameTextView, if (user.profile.uid == uid) "You" else user.profile.name)
+            setText(R.id.usernameTextView, "@${user.profile.username}")
+            setText(R.id.timeTextView, UsageStatsHelper.formatDuration(user.totalMs))
         }
     }
 
-    // Loads screen time for this week for you and friends
-    private fun loadLeaderboard() {
-        val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+    private fun loadLeaderboard(root: View) {
+        val auth = FirebaseAuth.getInstance()
+        val uid = auth.currentUser?.uid ?: return
         val db = FirebaseFirestore.getInstance()
-        // Start week on Sunday
+        val state = ViewModelProvider(requireActivity())[SocialScreenState::class.java]
+        state.selectAccount(uid)
         val today = LocalDate.now()
-        val weekStart = today.with(
-            TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY)
-        )
+        val weekStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY)).toString()
+        val status = root.findViewById<TextView>(R.id.leaderboardStatus)
 
-        db.collection("users").document(uid)
-            .collection("friends")
-            .get().addOnSuccessListener { snapshot ->
-                val userIds = (
-                        listOf(uid) + snapshot.documents.map { it.id }
-                        ).distinct()
+        val refresh = ++leaderboardRefresh
+        fun isCurrent() =
+            view === root && leaderboardRefresh == refresh && auth.currentUser?.uid == uid
+        fun showStatus(message: Int?) {
+            status.visibility = if (message == null) View.GONE else View.VISIBLE
+            if (message != null) status.setText(message)
+        }
 
-                val users = mutableListOf<LeaderboardUser>()
-                // Loads each user and displays leaderboard
-                fun loadNext(index: Int) {
-                    if (index >= userIds.size) {
-                        if (isAdded && view != null) {
-                            showLeaderboard(users)
-                        }
-                        return
-                    }
+        if (state.leaderboardWeek != weekStart) {
+            state.leaderboard = null
+            state.leaderboardWeek = weekStart
+        }
+        val cached = state.leaderboard
+        val visible = cached.orEmpty()
+        showLeaderboard(root, uid, visible)
+        showStatus(when {
+            cached == null -> R.string.leaderboard_loading
+            cached.isEmpty() -> R.string.leaderboard_empty
+            else -> null
+        })
 
-                    val userId = userIds[index]
-                    // Get names and usernames
-                    db.collection("userDirectory").document(userId)
-                        .get().addOnSuccessListener { document ->
-
-                            val name = if (userId == uid) {
-                                "You"
-                            } else {
-                                document.getString("displayName")
-                                    ?: document.getString("username")
-                                    ?: "Unknown User"
-                            }
-
-                            val username = document.getString("username") ?: "unknown"
-                            // Get their daily usage for the week
-                            db.collection("users").document(userId)
-                                .collection("dailyUsage")
-                                .whereGreaterThanOrEqualTo(
-                                    "date", weekStart.toString()
-                                ).whereLessThanOrEqualTo(
-                                    "date", today.toString()
-                                ).get().addOnSuccessListener { usageSnapshot ->
-                                    // Skip the ones with no data
-                                    if (!usageSnapshot.isEmpty) {
-                                        val totalMs = usageSnapshot.documents.sumOf {
-                                            it.getLong("totalMs") ?: 0L
-                                        }
-                                        users.add(LeaderboardUser(name, username, totalMs))
-                                    }
-                                    loadNext(index + 1)
-                                }.addOnFailureListener { e ->
-                                    Log.w(TAG, "Failed to load weekly usage", e)
-                                    if (isAdded) {
-                                        Toast.makeText(
-                                            requireContext(),
-                                            "Couldn't load leaderboard usage",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                    loadNext(index + 1)
-                                }
-                        }.addOnFailureListener { e ->
-                            Log.w(TAG, "Failed to load user profile", e)
-                            loadNext(index + 1)
-                        }
+        db.collection("users").document(uid).collection("friends").get(Source.SERVER)
+            .addOnSuccessListener { snapshot ->
+                if (!isCurrent()) return@addOnSuccessListener
+                val ids = (listOf(uid) + snapshot.documents.map { it.id }).distinct()
+                val previous = visible.associateBy { it.profile.uid }
+                val usageRequests = ids.associateWith { id ->
+                    UsageSync.leaderboardRef(id)
+                        .whereGreaterThanOrEqualTo("date", weekStart)
+                        .whereLessThanOrEqualTo("date", today.toString())
+                        .get(Source.SERVER)
                 }
-                loadNext(0)
-            }.addOnFailureListener { e ->
-                Log.w(TAG, "Failed to load friends", e)
+                val profileRequests = ids.associateWith { id ->
+                    previous[id]?.profile?.let { Tasks.forResult(it) } ?: db.loadSocialProfile(id)
+                }
+
+                Tasks.whenAllComplete(usageRequests.values + profileRequests.values)
+                    .addOnSuccessListener {
+                        if (!isCurrent()) return@addOnSuccessListener
+                        var fetchFailed = false
+                        val users = ids.mapNotNull { id ->
+                            val usage = usageRequests.getValue(id)
+                            val profile = profileRequests.getValue(id)
+                            if (!usage.isSuccessful) {
+                                val error = usage.exception as? FirebaseFirestoreException
+                                // Older friendships need a new acceptance before totals are shared.
+                                if (error?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                                    return@mapNotNull null
+                                }
+                                fetchFailed = true
+                                return@mapNotNull previous[id]
+                            }
+                            if (usage.result.isEmpty) return@mapNotNull null
+                            val displayProfile = if (profile.isSuccessful) profile.result else {
+                                SocialProfile(id, getString(R.string.unknown_user), "")
+                            }
+                            LeaderboardEntry(displayProfile, usage.result.documents.sumOf {
+                                it.getLong("totalMs") ?: 0L
+                            })
+                        }.sortedWith(compareBy({ it.totalMs }, { it.profile.uid }))
+
+                        state.leaderboard = users
+                        if (users != visible) showLeaderboard(root, uid, users)
+                        showStatus(when {
+                            fetchFailed -> R.string.leaderboard_error
+                            users.isEmpty() -> R.string.leaderboard_empty
+                            else -> null
+                        })
+                    }
+            }
+            .addOnFailureListener { e ->
+                Log.w(TAG, "Failed to load leaderboard friends", e)
+                if (isCurrent()) showStatus(R.string.leaderboard_error)
             }
     }
 

@@ -183,7 +183,7 @@ class UsageMonitorService : Service() {
         } else {
             emptyMap()
         }
-        val task = UsageSync.saveDays(uid, recentUsage + (day to apps))
+        val task = UsageSync.saveDays(uid, day, recentUsage + (day to apps))
         lastSyncAttempt = SyncAttempt(uid, day, totalMs, now, task)
         task.addOnFailureListener { e -> Log.w(TAG, "failed to sync usage", e) }
     }
@@ -201,7 +201,7 @@ class UsageMonitorService : Service() {
 
             val day = LocalDate.now()
             val snapshot = UsageStatsHelper.todaySnapshot(this, day)
-            syncUsage(uid, day, snapshot.totals)
+            if (snapshot.historyAvailable) syncUsage(uid, day, snapshot.totals)
             if (snapshot.openApps.isEmpty()) return // not on youtube/instagram right now
 
             val settings = settingsCache(uid)
@@ -228,28 +228,28 @@ class UsageMonitorService : Service() {
                     val lastAlert = alerts.getLong("${app}_alerted", 0L)
                     val remind = settings.getBoolean("remindIfIgnored", true)
                     if (lastAlert == 0L) {
-                        NotificationHelper.showLimitAlert(
+                        val posted = NotificationHelper.showLimitAlert(
                             this, app, "Time's up for $name",
                             "You've hit your $limitMin-minute daily limit. Time for a break!"
                         )
-                        alerts.edit { putLong("${app}_alerted", now) }
+                        if (posted) alerts.edit { putLong("${app}_alerted", now) }
                     } else if (remind && now - lastAlert >= REMIND_EVERY_MS) {
-                        NotificationHelper.showLimitAlert(
+                        val posted = NotificationHelper.showLimitAlert(
                             this, app, "Still on $name",
                             "You're ${UsageStatsHelper.formatDuration(used - limitMs)} over your daily limit"
                         )
-                        alerts.edit { putLong("${app}_alerted", now) }
+                        if (posted) alerts.edit { putLong("${app}_alerted", now) }
                     }
                 } else if (used >= limitMs - WARN_BEFORE_MS &&
                     settings.getBoolean("warnBeforeLimit", true) &&
                     !alerts.getBoolean("${app}_warned", false)
                 ) {
                     // within 5 min of the limit -> warn once
-                    NotificationHelper.showLimitAlert(
+                    val posted = NotificationHelper.showLimitAlert(
                         this, app, "${UsageStatsHelper.formatDuration(limitMs - used)} left on $name",
                         "You've used ${UsageStatsHelper.formatDuration(used)} of your $limitMin-minute limit"
                     )
-                    alerts.edit { putBoolean("${app}_warned", true) }
+                    if (posted) alerts.edit { putBoolean("${app}_warned", true) }
                 }
             }
         } catch (e: Exception) {

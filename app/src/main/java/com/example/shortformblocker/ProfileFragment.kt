@@ -129,7 +129,6 @@ class ProfileFragment : Fragment() {
 
                 val currentStreak = doc.getLong("currentStreak") ?: 0L
                 val longestStreak = doc.getLong("longestStreak") ?: 0L
-                val friendsCount = doc.getLong("friendsCount") ?: 0L
 
                 val createdAt = doc.getTimestamp("createdAt")
                 val memberSince = if (createdAt != null) {
@@ -149,7 +148,6 @@ class ProfileFragment : Fragment() {
 
                 currentStreakTextView.text = currentStreak.toString()
                 longestStreakTextView.text = longestStreak.toString()
-                friendsCountTextView.text = friendsCount.toString()
                 memberDateTextView.text = memberSince
 
                 // Save latest information to cache
@@ -159,7 +157,6 @@ class ProfileFragment : Fragment() {
                     putString("username", username)
                     putLong("currentStreak", currentStreak)
                     putLong("longestStreak", longestStreak)
-                    putLong("friendsCount", friendsCount)
                     putString("memberSince", memberSince)
                 }
             }
@@ -174,6 +171,13 @@ class ProfileFragment : Fragment() {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+
+        userRef.collection("friends").get().addOnSuccessListener { snapshot ->
+            if (this.view !== view || auth.currentUser?.uid != uid) return@addOnSuccessListener
+            val friendsCount = snapshot.size()
+            friendsCountTextView.text = friendsCount.toString()
+            prefs.edit { putLong("friendsCount", friendsCount.toLong()) }
+        }
 
         // Edit profile button
         editProfileButton.setOnClickListener {

@@ -14,6 +14,7 @@ import com.google.android.material.textfield.TextInputLayout
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -141,72 +142,61 @@ class SignUpFragment : Fragment() {
 
             auth.createUserWithEmailAndPassword(email, password)
                 .addOnSuccessListener { authResult ->
-                    if (!isAdded) return@addOnSuccessListener
-                    val uid = authResult.user?.uid
-                    if (uid == null) {
-                        createAccountButton.isEnabled = true
-                        Toast.makeText(
-                            requireContext(),
-                            "Account created, but user ID was missing.",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    val account = authResult.user ?: run {
+                        if (this.view === view) {
+                            createAccountButton.isEnabled = true
+                            Toast.makeText(requireContext(), "Couldn’t verify the new account", Toast.LENGTH_SHORT).show()
+                        }
+                        return@addOnSuccessListener
+                    }
+                    fun cancelRegistration(message: String, usernameTaken: Boolean = false) {
+                        account.delete().addOnCompleteListener { cleanup ->
+                            if (!cleanup.isSuccessful && auth.currentUser?.uid == account.uid) {
+                                auth.signOut()
+                            }
+                            if (this.view !== view) return@addOnCompleteListener
+                            createAccountButton.isEnabled = true
+                            if (usernameTaken) usernameLayout.error = message
+                            if (!usernameTaken || !cleanup.isSuccessful) {
+                                val status = if (cleanup.isSuccessful) message else {
+                                    "$message Account setup was interrupted. Please contact support if you can’t sign up again."
+                                }
+                                Toast.makeText(requireContext(), status, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+
+                    if (this.view !== view) {
+                        cancelRegistration("Registration canceled.")
                         return@addOnSuccessListener
                     }
 
-                    // Check if username is already taken
                     db.collection("userDirectory")
                         .whereEqualTo("username", username)
                         .limit(1)
-                        .get()
+                        .get(Source.SERVER)
                         .addOnSuccessListener { result ->
-                            if (!result.isEmpty) {
-                                // Username is taken, delete newly created Auth account
-                                authResult.user?.delete()
-                                    ?.addOnSuccessListener {
-                                        if (isAdded) {
-                                            usernameLayout.error = "Username is already taken"
-                                            createAccountButton.isEnabled = true
-                                        }
-                                    }?.addOnFailureListener {
-                                        if (isAdded) {
-                                            createAccountButton.isEnabled = true
-                                            Toast.makeText(
-                                                requireContext(),
-                                                "Failed to cancel registration",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                            } else {
-                                // Username is available, save profile
-                                seedUserDocuments(
+                            when {
+                                this.view !== view -> cancelRegistration("Registration canceled.")
+                                !result.isEmpty -> cancelRegistration("Username is already taken", usernameTaken = true)
+                                else -> seedUserDocuments(
                                     db = db,
-                                    uid = uid,
+                                    uid = account.uid,
                                     firstName = firstName,
                                     lastName = lastName,
                                     username = username,
                                     email = email,
                                     onComplete = {
-                                        if (!isAdded) return@seedUserDocuments
-                                        startActivity(Intent(requireContext(), MainActivity::class.java))
-                                        requireActivity().finish()
+                                        if (this.view === view) {
+                                            startActivity(Intent(requireContext(), MainActivity::class.java))
+                                            requireActivity().finish()
+                                        }
                                     },
-                                    onError = { message ->
-                                        if (!isAdded) return@seedUserDocuments
-                                        createAccountButton.isEnabled = true
-                                        Toast.makeText(requireContext(), message, Toast.LENGTH_LONG).show()
-                                    }
+                                    onError = { message -> cancelRegistration(message) }
                                 )
                             }
                         }.addOnFailureListener {
-                            if (isAdded) {
-                                createAccountButton.isEnabled = true
-                                Toast.makeText(
-                                    requireContext(),
-                                    "Failed to check username",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
+                            cancelRegistration("Failed to check username")
                         }
                 }.addOnFailureListener { e ->
                     if (!isAdded) return@addOnFailureListener

@@ -59,8 +59,13 @@ object NotificationHelper {
             .build()
 
     // a popup alert about a limit (warning, time's up, or reminder)
-    fun showLimitAlert(context: Context, appKey: String, title: String, text: String) {
-        if (!canNotify(context)) return
+    fun showLimitAlert(context: Context, appKey: String, title: String, text: String): Boolean {
+        val notifications = NotificationManagerCompat.from(context)
+        val channel = context.getSystemService(NotificationManager::class.java)
+            .getNotificationChannel(CHANNEL_ALERTS)
+        if (!canNotify(context) || !notifications.areNotificationsEnabled() ||
+            channel == null || channel.importance == NotificationManager.IMPORTANCE_NONE
+        ) return false
         val id = ALERT_ID_BASE + UsageStatsHelper.TRACKED_PACKAGES.values.indexOf(appKey).coerceAtLeast(0)
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_insights)
@@ -70,10 +75,11 @@ object NotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(openAppIntent(context))
             .build()
-        try {
-            NotificationManagerCompat.from(context).notify(id, notification)
+        return try {
+            notifications.notify(id, notification)
+            true
         } catch (_: SecurityException) {
-            // permission got revoked between the check and now, just skip it
+            false
         }
     }
 }

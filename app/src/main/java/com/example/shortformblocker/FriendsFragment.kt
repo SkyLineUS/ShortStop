@@ -9,11 +9,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.ViewModelProvider
+import com.google.android.gms.tasks.Tasks
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.button.MaterialButton
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.CollectionReference
+import com.google.firebase.firestore.MetadataChanges
 
 // Friends screen: search/add friends, pending friend requests, and the friends list.
 
@@ -43,6 +48,9 @@ class FriendsFragment : Fragment() {
         val friendRequestsContainer = view.findViewById<LinearLayout>(R.id.friendRequestsContainer)
         val myFriendsTitle = view.findViewById<TextView>(R.id.myFriendsTitle)
         val friendsContainer = view.findViewById<LinearLayout>(R.id.friendsContainer)
+        val state = ViewModelProvider(requireActivity())[SocialScreenState::class.java]
+        state.selectAccount(uid)
+        fun screenIsCurrent() = this.view === view && auth.currentUser?.uid == uid
 
 
         view.findViewById<View>(R.id.btn_back).setOnClickListener {
@@ -64,6 +72,7 @@ class FriendsFragment : Fragment() {
                 .limit(1)
                 .get()
                 .addOnSuccessListener { result ->
+                    if (!screenIsCurrent()) return@addOnSuccessListener
                     if (result.isEmpty){
                         Toast.makeText(requireContext(), "User not found", Toast.LENGTH_SHORT).show()
                     } else {
@@ -112,134 +121,135 @@ class FriendsFragment : Fragment() {
                 }
         }
 
-        // Listen for and load friend requests
-        requestsListener = db.collection("users")
-            .document(uid)
-            .collection("friendRequests")
-            .addSnapshotListener { requests, error ->
-                if (!isAdded || this@FriendsFragment.view !== view) {
-                    return@addSnapshotListener
+        fun renderRequests(profiles: List<SocialProfile>) {
+            friendRequestsTitle.text = getString(R.string.friend_request_count, profiles.size)
+            friendRequestsContainer.removeAllViews()
+            for (profile in profiles) {
+                val row = layoutInflater.inflate(R.layout.item_friend_request, friendRequestsContainer, false)
+                row.findViewById<TextView>(R.id.requestName).text = profile.name
+                row.findViewById<TextView>(R.id.requestUsername).text = "@${profile.username}"
+                row.findViewById<TextView>(R.id.requestAvatar).text = profile.initials
+                row.findViewById<View>(R.id.btn_accept).setOnClickListener {
+                    acceptFriendRequest(db, uid, profile.uid)
                 }
-
-                if (error != null) {
-                    Toast.makeText(requireContext(), "Failed to load friend requests", Toast.LENGTH_SHORT).show()
-                    return@addSnapshotListener
+                row.findViewById<View>(R.id.btn_decline).setOnClickListener {
+                    declineFriendRequest(db, uid, profile.uid)
                 }
-                // Clear old requests and display current requests
-                friendRequestsContainer.removeAllViews()
-                friendRequestsTitle.text = "Friend Requests (${requests?.size() ?: 0})"
+                friendRequestsContainer.addView(row)
+            }
+        }
 
-                for (request in requests?.documents.orEmpty()) {
-                    val senderUid = request.getString("fromUid") ?: continue
-
-                    // Get sender information
-                    db.collection("userDirectory")
-                        .document(senderUid)
-                        .get()
-                        .addOnSuccessListener { sender ->
-                            if (!isAdded || this@FriendsFragment.view !== view) {
-                                return@addOnSuccessListener
-                            }
-
-                            val displayName = sender.getString("displayName").orEmpty()
-                            val username = sender.getString("username").orEmpty()
-
-                            // Create friend request card
-                            val requestView = layoutInflater.inflate(
-                                R.layout.item_friend_request,
-                                friendRequestsContainer,
-                                false
-                            )
-
-                            val nameText = requestView.findViewById<TextView>(R.id.requestName)
-                            val usernameText = requestView.findViewById<TextView>(R.id.requestUsername)
-                            val avatarText = requestView.findViewById<TextView>(R.id.requestAvatar)
-                            val acceptButton = requestView.findViewById<MaterialButton>(R.id.btn_accept)
-                            val declineButton = requestView.findViewById<MaterialButton>(R.id.btn_decline)
-
-                            // Display sender information
-                            nameText.text = displayName
-                            usernameText.text = "@$username"
-
-                            avatarText.text = displayName
-                                .split(" ")
-                                .filter { it.isNotBlank() }
-                                .take(2)
-                                .map { it.first().uppercaseChar() }
-                                .joinToString("")
-
-                            // Handle accepting and declining
-                            acceptButton.setOnClickListener {
-                                acceptFriendRequest(db, uid, senderUid)
-                            }
-
-                            declineButton.setOnClickListener {
-                                declineFriendRequest(db, uid, senderUid)
-                            }
-
-                            friendRequestsContainer.addView(requestView)
+        fun renderFriends(profiles: List<SocialProfile>) {
+            myFriendsTitle.text = getString(R.string.friend_count, profiles.size)
+            friendsContainer.removeAllViews()
+            for (profile in profiles) {
+                val row = layoutInflater.inflate(R.layout.item_friend, friendsContainer, false)
+                row.findViewById<TextView>(R.id.friendName).text = profile.name
+                row.findViewById<TextView>(R.id.friendUsername).text = "@${profile.username}"
+                row.findViewById<TextView>(R.id.friendAvatar).text = profile.initials
+                row.findViewById<View>(R.id.removeFriendButton).setOnClickListener {
+                    confirmRemoval(db, uid, profile) {
+                        if (screenIsCurrent()) {
+                            val previous = state.friends
+                            state.forgetFriend(profile.uid)
+                            if (previous != state.friends) renderFriends(state.friends.orEmpty())
+                        } else if (auth.currentUser?.uid == uid) {
+                            state.forgetFriend(profile.uid)
                         }
+                    }
+                }
+                friendsContainer.addView(row)
+            }
+        }
+
+        val user = db.collection("users").document(uid)
+        requestsListener = observeProfiles(
+            db, user.collection("friendRequests"), ::screenIsCurrent,
+            { state.requests }, { state.requests = it }, friendRequestsTitle, ::renderRequests
+        )
+        friendsListener = observeProfiles(
+            db, user.collection("friends"), ::screenIsCurrent,
+            { state.friends },
+            { rows ->
+                state.friends = rows
+                val ids = rows.map { it.uid }.toSet()
+                state.leaderboard = state.leaderboard?.filter { it.profile.uid == uid || it.profile.uid in ids }
+            },
+            myFriendsTitle, ::renderFriends
+        )
+    }
+
+    private fun observeProfiles(
+        db: FirebaseFirestore,
+        collection: CollectionReference,
+        isCurrent: () -> Boolean,
+        cached: () -> List<SocialProfile>?,
+        save: (List<SocialProfile>) -> Unit,
+        title: TextView,
+        render: (List<SocialProfile>) -> Unit
+    ): ListenerRegistration {
+        var revision = 0
+        val titleText = title.text
+        val initial = cached()
+        if (initial == null) title.setText(R.string.loading_friends)
+        else render(initial)
+
+        return collection.addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+            if (!isCurrent()) return@addSnapshotListener
+            val version = ++revision
+            if (error != null || snapshot == null) {
+                if (cached() == null) title.text = titleText
+                Toast.makeText(requireContext(), R.string.friends_load_failed, Toast.LENGTH_SHORT).show()
+                return@addSnapshotListener
+            }
+            // A cache snapshot may be partial. Keep the last complete list until the server replies.
+            if (snapshot.metadata.isFromCache && !snapshot.metadata.hasPendingWrites() &&
+                (cached() != null || snapshot.isEmpty)
+            ) return@addSnapshotListener
+
+            val cachedById = cached().orEmpty().associateBy { it.uid }
+            val profiles = snapshot.documents.map { doc -> db.loadSocialProfile(doc.id) }
+            Tasks.whenAllComplete(profiles).addOnSuccessListener {
+                if (!isCurrent() || version != revision) return@addOnSuccessListener
+                val rows = profiles.mapIndexed { index, task ->
+                    if (task.isSuccessful) task.result else {
+                        val id = snapshot.documents[index].id
+                        cachedById[id] ?: SocialProfile(id, getString(R.string.unknown_user), "")
+                    }
+                }.sortedWith(compareBy({ it.name.lowercase() }, { it.uid }))
+                if (rows != cached()) {
+                    save(rows)
+                    render(rows)
                 }
             }
+        }
+    }
 
-        // Listen for and load friends
-        friendsListener = db.collection("users")
-            .document(uid)
-            .collection("friends")
-            .addSnapshotListener { friends, error ->
-                if (!isAdded || this@FriendsFragment.view !== view) {
-                    return@addSnapshotListener
-                }
-
-                if (error != null) {
-                    Toast.makeText(requireContext(), "Failed to load friends", Toast.LENGTH_SHORT).show()
-                    return@addSnapshotListener
-                }
-                // Clear previous friend cards
-                friendsContainer.removeAllViews()
-                myFriendsTitle.text = "My Friends (${friends?.size() ?: 0})"
-
-                for (friend in friends?.documents.orEmpty()) {
-                    val friendUid = friend.id
-
-                    // Get friend information
-                    db.collection("userDirectory")
-                        .document(friendUid)
-                        .get()
-                        .addOnSuccessListener { user ->
-                            if (!isAdded || this@FriendsFragment.view !== view) {
-                                return@addOnSuccessListener
-                            }
-
-                            val displayName = user.getString("displayName").orEmpty()
-                            val username = user.getString("username").orEmpty()
-
-                            // Create friend card
-                            val friendView = layoutInflater.inflate(
-                                R.layout.item_friend,
-                                friendsContainer,
-                                false
-                            )
-
-                            val nameText = friendView.findViewById<TextView>(R.id.friendName)
-                            val usernameText = friendView.findViewById<TextView>(R.id.friendUsername)
-                            val avatarText = friendView.findViewById<TextView>(R.id.friendAvatar)
-
-                            // Display friend's information
-                            nameText.text = displayName
-                            usernameText.text = "@$username"
-
-                            avatarText.text = displayName
-                                .split(" ")
-                                .filter { it.isNotBlank() }
-                                .take(2)
-                                .map { it.first().uppercaseChar() }
-                                .joinToString("")
-
-                            friendsContainer.addView(friendView)
+    private fun confirmRemoval(
+        db: FirebaseFirestore, uid: String, profile: SocialProfile, onRemoved: () -> Unit
+    ) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.remove_friend)
+            .setMessage(getString(R.string.remove_friend_confirmation, profile.name))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.remove_friend) { _, _ ->
+                val users = db.collection("users")
+                val mine = users.document(uid)
+                val theirs = users.document(profile.uid)
+                db.batch()
+                    .delete(mine.collection("friends").document(profile.uid))
+                    .delete(theirs.collection("friends").document(uid))
+                    .delete(mine.collection("friendApprovals").document(profile.uid))
+                    .delete(theirs.collection("friendApprovals").document(uid))
+                    .commit()
+                    .addOnSuccessListener { onRemoved() }
+                    .addOnFailureListener {
+                        if (isAdded) {
+                            Toast.makeText(requireContext(), R.string.remove_friend_failed, Toast.LENGTH_SHORT).show()
                         }
-                }
+                    }
             }
+            .show()
     }
 
     // Accept a friend request and create friendship for both users
@@ -263,19 +273,17 @@ class FriendsFragment : Fragment() {
             .collection("friendRequests")
             .document(senderUid)
 
-        // Update friendship records and friend counts
-        val myUser = db.collection("users").document(uid)
-        val theirUser = db.collection("users").document(senderUid)
-
+        val approval = db.collection("users").document(uid)
+            .collection("friendApprovals").document(senderUid)
         val batch = db.batch()
-
-        batch.set(myFriend, mapOf("addedAt" to FieldValue.serverTimestamp()))
-        batch.set(theirFriend, mapOf("addedAt" to FieldValue.serverTimestamp()))
-
-        batch.update(myUser, "friendsCount", FieldValue.increment(1))
-        batch.update(theirUser, "friendsCount", FieldValue.increment(1))
-        // Remove pending request
+        val acceptedAt = mapOf("addedAt" to FieldValue.serverTimestamp())
+        batch.set(myFriend, acceptedAt)
+        batch.set(theirFriend, acceptedAt)
+        batch.set(approval, acceptedAt)
         batch.delete(request)
+        // Acceptance also clears a crossing request sent by the recipient.
+        batch.delete(db.collection("users").document(senderUid)
+            .collection("friendRequests").document(uid))
 
         batch.commit().addOnSuccessListener {
                 if (isAdded) {

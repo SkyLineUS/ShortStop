@@ -10,4 +10,15 @@
     <string name="block_instagram_reels">Instagram Reels</string>
     <string name="enable_short_form_blocking">Enable ShortStop in Accessibility settings</string>
     <string name="accessibility_settings_unavailable">Accessibility settings are unavailable on this device</string>
+    <string name="remove_friend">Remove friend</string>
+    <string name="remove_friend_confirmation">Remove %1$s from your friends? You’ll both lose access to each other’s leaderboard totals.</string>
+    <string name="remove_friend_failed">Couldn’t remove friend</string>
+    <string name="friend_count">My Friends (%1$d)</string>
+    <string name="friend_request_count">Friend Requests (%1$d)</string>
+    <string name="loading_friends">Loading…</string>
+    <string name="friends_load_failed">Couldn’t load friends or requests</string>
+    <string name="unknown_user">Unknown user</string>
+    <string name="leaderboard_loading">Loading leaderboard…</string>
+    <string name="leaderboard_empty">No usage totals available this week</string>
+    <string name="leaderboard_error">Couldn’t refresh leaderboard</string>
 </resources>

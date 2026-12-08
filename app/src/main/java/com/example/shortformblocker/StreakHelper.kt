@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.google.firebase.firestore.FirebaseFirestore
 import java.time.LocalDate
+import java.time.ZoneId
 
 // the streak = how many days in a row the user stayed under their total daily limit
 // (targeted apps limits added up). going over today's limit breaks it right away
@@ -12,6 +13,28 @@ object StreakHelper {
     private const val TAG = "StreakHelper"
 
     data class Streak(val current: Long, val longest: Long)
+
+    internal data class CompletedDays(val current: Long, val longest: Long, val through: LocalDate)
+
+    internal fun countCompletedDays(
+        previous: CompletedDays,
+        today: LocalDate,
+        knownUsage: (LocalDate) -> Long?,
+        limit: (LocalDate) -> Long
+    ): CompletedDays {
+        var result = previous
+        var day = previous.through.plusDays(1)
+        val oldestRecoverable = today.minusDays(9)
+        while (day.isBefore(today)) {
+            val used = knownUsage(day)
+            // Wait for missing recent data. Once it ages out, resume with a new streak.
+            if (used == null && !day.isBefore(oldestRecoverable)) break
+            val current = if (used != null && used < limit(day)) result.current + 1 else 0
+            result = CompletedDays(current, maxOf(result.longest, current), day)
+            day = day.plusDays(1)
+        }
+        return result
+    }
 
     // deviceUsage = what the phone has for the last few days (empty if there's no usage access)
     // saves the new streak to the user doc so the profile page shows the same thing
@@ -31,52 +54,48 @@ object StreakHelper {
             val savedStreak = doc.getLong("currentStreak") ?: 0L
             val savedLongest = doc.getLong("longestStreak") ?: 0L
 
-            // the last day that's already been counted. accounts that don't have this yet
-            // just start counting from today
+            val accountStart = doc.getTimestamp("createdAt")?.toDate()
+                ?.toInstant()?.atZone(ZoneId.systemDefault())?.toLocalDate()
             val checkedThrough = doc.getString("streakCheckedThrough")
-                ?.let { LocalDate.parse(it) } ?: yesterday
+                ?.let { LocalDate.parse(it) } ?: minOf(accountStart?.minusDays(1) ?: yesterday, yesterday)
 
             // grab saved usage for the days we still need to count (and at least the last week)
             val from = minOf(checkedThrough.plusDays(1), today.minusDays(6))
             usageRef.whereGreaterThanOrEqualTo("date", from.toString()).get()
                 .addOnSuccessListener { snapshot ->
-                    val stored = snapshot.documents.associate { it.id to (it.getLong("totalMs") ?: 0L) }
+                    val stored = snapshot.documents.associateBy { it.id }
 
-                    // same as metrics: take whichever is bigger, phone or firestore
-                    fun overLimit(day: LocalDate): Boolean {
-                        val used = maxOf(
-                            deviceUsage[day]?.values?.sum() ?: 0L,
-                            stored[day.toString()] ?: 0L
-                        )
-                        return used > UsageMonitorService.totalLimitMs(limits, day.toString())
+                    fun knownUsage(day: LocalDate): Long? {
+                        val local = deviceUsage[day]?.values?.sum()
+                        val saved = stored[day.toString()]
+                        val confirmed = day == today || saved?.getBoolean("observedDay") == true
+                        val remote = if (confirmed || local != null) saved?.getLong("totalMs") else null
+                        return listOfNotNull(local, remote).maxOrNull()
                     }
 
-                    // go through each finished day we haven't counted yet
-                    // (days with no usage at all count as staying under the limit)
-                    var streak = savedStreak
-                    var longest = savedLongest
-                    var day = checkedThrough.plusDays(1)
-                    while (!day.isAfter(yesterday)) {
-                        streak = if (overLimit(day)) 0 else streak + 1
-                        longest = maxOf(longest, streak)
-                        day = day.plusDays(1)
-                    }
+                    val completed = countCompletedDays(
+                        CompletedDays(doc.getLong("completedStreak") ?: savedStreak, savedLongest, checkedThrough),
+                        today,
+                        ::knownUsage
+                    ) { day -> UsageMonitorService.totalLimitMs(limits, day.toString()) }
 
-                    // today isn't over so it doesn't add to the streak yet, but going over breaks it now
-                    if (overLimit(today)) streak = 0
+                    val todayUsage = knownUsage(today)
+                    val streak = if (todayUsage != null &&
+                        todayUsage >= UsageMonitorService.totalLimitMs(limits, today.toString())
+                    ) 0 else completed.current
 
-                    // only write if something changed
-                    if (streak != savedStreak || longest != savedLongest || checkedThrough != yesterday) {
+                    if (streak != savedStreak || completed.longest != savedLongest || completed.through != checkedThrough) {
                         userRef.update(
                             mapOf(
                                 "currentStreak" to streak,
-                                "longestStreak" to longest,
-                                "streakCheckedThrough" to yesterday.toString()
+                                "completedStreak" to completed.current,
+                                "longestStreak" to completed.longest,
+                                "streakCheckedThrough" to completed.through.toString()
                             )
                         ).addOnFailureListener { e -> Log.w(TAG, "failed to save streak", e) }
                     }
 
-                    onResult(Streak(streak, longest))
+                    onResult(Streak(streak, completed.longest))
                 }
                 .addOnFailureListener { e ->
                     // couldn't load saved usage -> just show what was saved before
